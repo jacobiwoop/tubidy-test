@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -314,26 +315,41 @@ func (s *AuthStore) SyncHandler(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		raw, err := os.ReadFile(path)
 		if err != nil {
-			json.NewEncoder(w).Encode(SyncPayload{Data: json.RawMessage(`{}`), UpdatedAt: 0})
+			json.NewEncoder(w).Encode(map[string]any{
+				"ok": true, "updatedAt": int64(0), "data": map[string]any{},
+				"liked": []any{}, "playlists": []any{}, "recent": []any{},
+			})
 			return
 		}
-		w.Write(raw)
-	case http.MethodPut, http.MethodPost:
-		var body struct {
-			Data json.RawMessage `json:"data"`
+		var saved SyncPayload
+		if json.Unmarshal(raw, &saved) != nil {
+			w.Write(raw)
+			return
 		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 5<<20)).Decode(&body); err != nil {
+		writeSyncResponse(w, saved)
+	case http.MethodPut, http.MethodPost:
+		rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 5<<20))
+		if err != nil {
 			writeError(w, http.StatusBadRequest, "données de synchronisation invalides")
 			return
 		}
-		if len(body.Data) == 0 {
-			body.Data = json.RawMessage(`{}`)
+		var top map[string]json.RawMessage
+		if err := json.Unmarshal(rawBody, &top); err != nil {
+			writeError(w, http.StatusBadRequest, "données de synchronisation invalides")
+			return
 		}
-		payload := SyncPayload{Data: body.Data, UpdatedAt: time.Now().UnixMilli()}
+		dataRaw := json.RawMessage(rawBody)
+		if inner, ok := top["data"]; ok && len(inner) > 0 && string(inner) != "null" {
+			dataRaw = inner
+		}
+		if len(dataRaw) == 0 {
+			dataRaw = json.RawMessage(`{}`)
+		}
+		payload := SyncPayload{Data: dataRaw, UpdatedAt: time.Now().UnixMilli()}
 		b, _ := json.Marshal(payload)
 		s.mu.Lock()
 		tmp := path + ".tmp"
-		err := os.WriteFile(tmp, b, 0o600)
+		err = os.WriteFile(tmp, b, 0o600)
 		if err == nil {
 			err = os.Rename(tmp, path)
 		}
@@ -342,8 +358,25 @@ func (s *AuthStore) SyncHandler(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "échec de sauvegarde")
 			return
 		}
-		json.NewEncoder(w).Encode(map[string]any{"ok": true, "updatedAt": payload.UpdatedAt})
+		writeSyncResponse(w, payload)
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "méthode GET ou PUT attendue")
 	}
+}
+
+func writeSyncResponse(w http.ResponseWriter, saved SyncPayload) {
+	out := map[string]any{
+		"ok":        true,
+		"updatedAt": saved.UpdatedAt,
+		"data":      saved.Data,
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(saved.Data, &fields) == nil {
+		for _, k := range []string{"liked", "playlists", "recent"} {
+			if v, ok := fields[k]; ok {
+				out[k] = v
+			}
+		}
+	}
+	json.NewEncoder(w).Encode(out)
 }
