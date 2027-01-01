@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -41,6 +42,13 @@ type Config struct {
 	// Relais de téléchargement (Cloudflare Worker, dossier relay/) et secret partagé pour signer ses liens ;
 	// vides : pas de téléchargement.
 	RelayURL, RelaySecret string
+
+	// Auto-hébergement Docker : persistance (/data), comptes/sync (JWT), Jam temps réel et SPA statique.
+	DataDir    string
+	AuthSecret string
+	StaticDir  string
+	Auth       *AuthStore
+	Jam        *JamHub
 }
 
 // DefaultProviders renvoie Audiomack, NetEase, Kuwo et QQ, plus JOOX si jooxToken est fourni, et Waptrick en dernier
@@ -62,15 +70,29 @@ func DefaultProviders(jooxToken string) []provider.Provider {
 // (session du compte de service, rendue par /v1/access_token ; valable un an) et RELAY_URL / RELAY_SECRET
 // (relais de téléchargement).
 func ConfigFromEnv() Config {
+	dataDir := os.Getenv("DATA_DIR")
+	if dataDir == "" {
+		dataDir = "/tmp/spotiwoop-data"
+	}
+	authSecret := os.Getenv("AUTH_SECRET")
+	relaySecret := os.Getenv("RELAY_SECRET")
+	if relaySecret == "" && authSecret != "" {
+		relaySecret = authSecret
+	}
 	cfg := Config{
 		Providers:   DefaultProviders(os.Getenv("JOOX_TOKEN")),
 		Timeout:     15 * time.Second,
 		APIKey:      os.Getenv("RESOLVE_API_KEY"),
 		AM:          audiomack.New(),
-		SP:          spotify.New(),
+		SP:          spotify.New(spotify.WithHashStorePath(filepath.Join(dataDir, "spotify_hashes.json"))),
 		Lyrics:      lyrics.NewRaces(lyrics.New()),
 		RelayURL:    strings.TrimRight(os.Getenv("RELAY_URL"), "/"),
-		RelaySecret: os.Getenv("RELAY_SECRET"),
+		RelaySecret: relaySecret,
+		DataDir:     dataDir,
+		AuthSecret:  authSecret,
+		StaticDir:   os.Getenv("STATIC_DIR"),
+		Auth:        NewAuthStore(dataDir, authSecret),
+		Jam:         NewJamHub(),
 	}
 	if tok, sec := os.Getenv("AUDIOMACK_TOKEN"), os.Getenv("AUDIOMACK_TOKEN_SECRET"); tok != "" && sec != "" {
 		cfg.AMUser = audiomack.New(audiomack.WithUserToken(tok, sec))
@@ -136,42 +158,57 @@ func relayPlainHTTP(cfg Config, apiBase string, resp *Response) {
 // navigateur redemande la suite tout seul, puisque la réponse annonce la plage servie et la taille totale.
 const audioChunk = 4 << 20
 
-// AudioHandler relaie par morceaux un lien signé par signedRelayURL. La signature tient lieu de clé d'accès : une
-// balise audio ne peut pas envoyer d'en-tête, et sans elle ce serait un proxy ouvert.
+// AudioHandler relaie un lien signé par signedRelayURL (streaming Range ou téléchargement complet dl=1).
 func AudioHandler(cfg Config) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Headers", "Range, X-Api-Key")
+		w.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges, Content-Type")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		q := r.URL.Query()
 		src, e := q.Get("u"), q.Get("e")
 		exp, err := strconv.ParseInt(e, 10, 64)
 		mac := hmac.New(sha256.New, []byte(cfg.RelaySecret))
 		mac.Write([]byte(src + "\n" + e))
-		if cfg.RelaySecret == "" || err != nil || !strings.HasPrefix(src, "http://") || time.Now().Unix() > exp ||
+		validScheme := strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://")
+		if cfg.RelaySecret == "" || err != nil || !validScheme || time.Now().Unix() > exp ||
 			!hmac.Equal([]byte(q.Get("s")), []byte(hex.EncodeToString(mac.Sum(nil)))) {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			writeError(w, http.StatusForbidden, "lien invalide ou expiré")
 			return
 		}
-		start, end := int64(0), int64(audioChunk-1)
-		if m := audioRangeRE.FindStringSubmatch(r.Header.Get("Range")); m != nil {
-			start, _ = strconv.ParseInt(m[1], 10, 64)
-			end = start + audioChunk - 1
-			if asked, err := strconv.ParseInt(m[2], 10, 64); err == nil && asked < end {
-				end = asked
-			}
-		}
 		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, src, nil)
 		if err != nil {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			writeError(w, http.StatusBadGateway, "lien source invalide")
 			return
 		}
 		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36")
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+
+		isDownload := q.Get("dl") == "1"
+		if !isDownload {
+			start, end := int64(0), int64(audioChunk-1)
+			if m := audioRangeRE.FindStringSubmatch(r.Header.Get("Range")); m != nil {
+				start, _ = strconv.ParseInt(m[1], 10, 64)
+				end = start + audioChunk - 1
+				if asked, err := strconv.ParseInt(m[2], 10, 64); err == nil && asked < end {
+					end = asked
+				}
+			}
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+		}
 		res, err := http.DefaultClient.Do(req)
 		if err != nil {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			writeError(w, http.StatusBadGateway, "source injoignable")
 			return
 		}
 		defer res.Body.Close()
-		if res.StatusCode != http.StatusPartialContent {
+		if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusPartialContent {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			writeError(w, http.StatusBadGateway, fmt.Sprintf("source : HTTP %d", res.StatusCode))
 			return
 		}
@@ -181,9 +218,8 @@ func AudioHandler(cfg Config) http.HandlerFunc {
 			}
 		}
 		w.Header().Set("Accept-Ranges", "bytes")
-		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Cache-Control", "private, no-store")
-		w.WriteHeader(http.StatusPartialContent)
+		w.WriteHeader(res.StatusCode)
 		io.Copy(w, res.Body)
 	}
 }
@@ -191,10 +227,27 @@ func AudioHandler(cfg Config) http.HandlerFunc {
 // publicBase rend l'adresse par laquelle l'API a été appelée.
 func publicBase(r *http.Request) string {
 	scheme := "https"
-	if r.TLS == nil && r.Header.Get("X-Forwarded-Proto") != "https" && strings.HasPrefix(r.Host, "localhost") {
+	if r.TLS == nil && r.Header.Get("X-Forwarded-Proto") != "https" &&
+		(strings.HasPrefix(r.Host, "localhost") || strings.HasPrefix(r.Host, "127.0.0.1")) {
 		scheme = "http"
 	}
 	return scheme + "://" + r.Host
+}
+
+func effectiveDownloadURL(cfg Config, apiBase, src string) string {
+	if cfg.RelayURL != "" {
+		return downloadURL(cfg, src)
+	}
+	if cfg.RelaySecret == "" || src == "" {
+		return ""
+	}
+	localCfg := cfg
+	localCfg.RelayURL = apiBase + "/api/audio"
+	u := signedRelayURL(localCfg, src, relayTTL)
+	if u == "" {
+		return ""
+	}
+	return u + "&dl=1"
 }
 
 // signedRelayURL signe le lien source pour le relais : s = HMAC-SHA256(secret, u + "\n" + e).
@@ -265,8 +318,9 @@ func ResolveHandler(cfg Config) http.HandlerFunc {
 		if am, _ := strconv.ParseInt(params.Get("am"), 10, 64); am > 0 && cfg.AM != nil {
 			if resp, ok := resolveAudiomackID(r.Context(), cfg, am, q); ok {
 				if params.Get("download") == "1" {
-					resp.DownloadURL = downloadURL(cfg, resp.Best.StreamURL)
+					resp.DownloadURL = effectiveDownloadURL(cfg, publicBase(r), resp.Best.StreamURL)
 				}
+				relayPlainHTTP(cfg, publicBase(r), &resp)
 				json.NewEncoder(w).Encode(resp)
 				return
 			}
@@ -306,7 +360,7 @@ func ResolveHandler(cfg Config) http.HandlerFunc {
 		if resp.Best == nil {
 			w.WriteHeader(http.StatusNotFound)
 		} else if params.Get("download") == "1" {
-			resp.DownloadURL = downloadURL(cfg, resp.Best.StreamURL)
+			resp.DownloadURL = effectiveDownloadURL(cfg, publicBase(r), resp.Best.StreamURL)
 		}
 		relayPlainHTTP(cfg, publicBase(r), &resp)
 		json.NewEncoder(w).Encode(resp)
@@ -329,23 +383,52 @@ func resolveAudiomackID(ctx context.Context, cfg Config, id int64, q string) (Re
 		Outcomes: []provider.Outcome{{Provider: "audiomack", Result: best, Ms: ms}}}, true
 }
 
-// Mux sert /resolve, /api/…, /health et une page de test qui joue chaque source.
+// Mux sert /resolve, /api/…, /health, les endpoints Auth/Sync/Jam et le SPA statique (ou la page de test).
 func Mux(cfg Config) *http.ServeMux {
+	if cfg.Auth == nil {
+		cfg.Auth = NewAuthStore(cfg.DataDir, cfg.AuthSecret)
+	}
+	if cfg.Jam == nil {
+		cfg.Jam = NewJamHub()
+	}
 	mux := http.NewServeMux()
 	mux.Handle("/resolve", ResolveHandler(cfg))
+	mux.HandleFunc("/api/auth/register", cfg.Auth.RegisterHandler)
+	mux.HandleFunc("/api/auth/login", cfg.Auth.LoginHandler)
+	mux.HandleFunc("/api/auth/me", cfg.Auth.MeHandler)
+	mux.HandleFunc("/api/sync", cfg.Auth.SyncHandler)
+	mux.HandleFunc("/api/jam/create", cfg.Jam.CreateHandler)
+	mux.HandleFunc("/api/jam/info", cfg.Jam.InfoHandler)
+	mux.HandleFunc("/api/jam/ws", cfg.Jam.WSHandler)
 	mux.Handle("/api/", API(cfg))
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"status":"ok"}`)
 	})
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/" {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		io.WriteString(w, testPage)
-	})
+	if cfg.StaticDir != "" {
+		fs := http.FileServer(http.Dir(cfg.StaticDir))
+		indexPath := filepath.Join(cfg.StaticDir, "index.html")
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			clean := filepath.Clean(strings.TrimPrefix(r.URL.Path, "/"))
+			if clean != "." && clean != "" {
+				full := filepath.Join(cfg.StaticDir, clean)
+				if info, err := os.Stat(full); err == nil && !info.IsDir() {
+					fs.ServeHTTP(w, r)
+					return
+				}
+			}
+			http.ServeFile(w, r, indexPath)
+		})
+	} else {
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			io.WriteString(w, testPage)
+		})
+	}
 	return mux
 }
 

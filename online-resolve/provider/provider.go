@@ -135,7 +135,7 @@ func SplitArtists(s string) []string {
 const DurationToleranceSec = 5
 
 // LooseToleranceSec est l'écart accepté en second essai pour un titre connu seulement par sa vidéo YouTube.
-const LooseToleranceSec = 30
+const LooseToleranceSec = 15
 
 func (q Query) tolerance() int {
 	if q.ToleranceSec > 0 {
@@ -156,8 +156,15 @@ func durationMatches(q Query, sec int) bool {
 // alteredMarkers repèrent les versions qui ne sont pas l'enregistrement original : souvent à la même
 // durée que lui (un karaoké est calé dessus), la vérification de durée ne les distingue pas.
 var alteredMarkers = []string{
-	"432hz", "432 hz", "528hz", "528 hz", "slowed", "sped up", "speed up", "nightcore", "8d audio", "reverb",
-	"remix", "karaoke", "instrumental", "cover", "acoustic", "originally performed", "bootleg", "mashup",
+	"432hz", "432 hz", "528hz", "528 hz", "639hz", "639 hz", "slowed", "sped up", "speed up", "nightcore",
+	"8d audio", "8d", "reverb", "tiktok", "remix", "karaoke", "instrumental", "cover", "acoustic",
+	"originally performed", "bootleg", "mashup", "翻唱", "伴奏", "dj版", "live版", "纯音乐", "变速",
+}
+
+var alteredHzRE = regexp.MustCompile(`\b\d{3,4}\s*hz\b`)
+
+var artistStopWords = map[string]bool{
+	"the": true, "lil": true, "big": true, "and": true, "les": true, "des": true, "for": true, "von": true, "van": true, "feat": true,
 }
 
 // ArtistMatches est vrai si au moins un mot significatif de artist figure dans la requête
@@ -168,9 +175,20 @@ func ArtistMatches(artist, query string) bool {
 		return true
 	}
 	q := " " + normalize(query) + " "
+	significant := 0
 	for _, w := range words {
-		if len([]rune(w)) >= 3 && strings.Contains(q, " "+w+" ") {
-			return true
+		if len([]rune(w)) >= 3 && !artistStopWords[w] {
+			significant++
+			if strings.Contains(q, " "+w+" ") {
+				return true
+			}
+		}
+	}
+	if significant == 0 {
+		for _, w := range words {
+			if len([]rune(w)) >= 2 && strings.Contains(q, " "+w+" ") {
+				return true
+			}
 		}
 	}
 	// Si aucun match direct et que l'un contient du Kana/japonais, tenter avec la translittération
@@ -180,7 +198,7 @@ func ArtistMatches(artist, query string) bool {
 		tWords := strings.Fields(normalize(tArtist))
 		tQ := " " + normalize(tQuery) + " "
 		for _, w := range tWords {
-			if len([]rune(w)) >= 3 && (strings.Contains(tQ, " "+w+" ") || strings.Contains(normalize(tQuery), w)) {
+			if len([]rune(w)) >= 3 && !artistStopWords[w] && (strings.Contains(tQ, " "+w+" ") || strings.Contains(normalize(tQuery), w)) {
 				return true
 			}
 		}
@@ -205,6 +223,9 @@ func IsAlteredVersion(title, query string) bool {
 		if strings.Contains(t, m) && !strings.Contains(q, m) {
 			return true
 		}
+	}
+	if alteredHzRE.MatchString(t) && !alteredHzRE.MatchString(q) {
+		return true
 	}
 	return false
 }

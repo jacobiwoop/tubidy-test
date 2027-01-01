@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"online-resolve/qq"
 )
@@ -24,6 +25,8 @@ func NewQQ(client *qq.Client) *QQ {
 func (p *QQ) Name() string { return "qq" }
 
 func (p *QQ) Resolve(ctx context.Context, q Query) (Result, error) {
+	ctx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
+	defer cancel()
 	songs, err := p.client.Search(ctx, searchTerm(q))
 	if err != nil {
 		return Result{}, err

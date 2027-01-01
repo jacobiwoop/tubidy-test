@@ -27,6 +27,7 @@ func main() {
 	all := flag.Bool("all", false, "attendre toutes les sources au lieu de rendre le premier lien (comparaison)")
 	asJSON := flag.Bool("json", false, "sortie JSON")
 	serve := flag.String("serve", "", "lancer le serveur HTTP sur cette adresse (ex. :8090)")
+	staticDir := flag.String("static", os.Getenv("STATIC_DIR"), "dossier du site web compilé (web/dist)")
 	apiKey := flag.String("api-key", os.Getenv("RESOLVE_API_KEY"), "clé exigée dans l'en-tête X-Api-Key du serveur (vide : accès libre)")
 	flag.Parse()
 
@@ -37,9 +38,12 @@ func main() {
 	}
 	cfg := server.ConfigFromEnv() // clients du catalogue (Audiomack, Spotify) et compte de service éventuel
 	cfg.Providers, cfg.Timeout, cfg.APIKey = providers, *timeout, *apiKey
+	if *staticDir != "" {
+		cfg.StaticDir = *staticDir
+	}
 
 	if *serve != "" {
-		log.Printf("serveur sur http://localhost%s (clé d'accès : %v)", *serve, cfg.APIKey != "")
+		log.Printf("serveur sur http://localhost%s (static=%q, data=%q, relay=%v)", *serve, cfg.StaticDir, cfg.DataDir, cfg.RelaySecret != "")
 		log.Fatal(http.ListenAndServe(*serve, server.Mux(cfg)))
 	}
 	if strings.TrimSpace(*query) == "" {

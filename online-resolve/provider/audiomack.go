@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
+	"strings"
 
 	"online-resolve/audiomack"
 )
@@ -27,10 +29,14 @@ func (a *Audiomack) Name() string { return "audiomack" }
 // Resolve prend le premier résultat de la recherche et ne passe au suivant
 // que si son lien audio ne peut pas être obtenu.
 func (a *Audiomack) Resolve(ctx context.Context, q Query) (Result, error) {
-	songs, err := a.client.SearchSongs(ctx, q.Text, audiomack.SearchOptions{Limit: 10})
+	songs, err := a.client.SearchSongs(ctx, searchTerm(q), audiomack.SearchOptions{Limit: 10})
 	if err != nil {
 		return Result{}, err
 	}
+	// Prioriser les comptes vérifiés sans casser l'ordre de pertinence relatif.
+	sort.SliceStable(songs, func(i, j int) bool {
+		return audiomack.IsVerified(songs[i].Uploader.Verified) && !audiomack.IsVerified(songs[j].Uploader.Verified)
+	})
 	tried, skippedDuration := 0, 0
 	var lastErr error
 	for _, t := range songs {
@@ -38,8 +44,12 @@ func (a *Audiomack) Resolve(ctx context.Context, q Query) (Result, error) {
 		if t.GeoRestricted || t.PremiumOnly == "yes" {
 			continue
 		}
-		// Autre version (karaoké, remix…) ou autre artiste (reprise) : pas l'enregistrement demandé.
-		if IsAlteredVersion(t.Title+" "+t.Artist, q.Text) || !ArtistMatches(t.Artist, q.Text) {
+		// Autre version (karaoké, remix, slug TikTok…) ou autre artiste/titre : pas l'enregistrement demandé.
+		slugText := strings.ReplaceAll(t.URLSlug, "-", " ")
+		if IsAlteredVersion(t.Title+" "+t.Artist+" "+slugText, q.Text) {
+			continue
+		}
+		if t.Artist != "" && !sameRecording(t.Title, t.Artist, q) {
 			continue
 		}
 		// Durée trop éloignée de Spotify : autre enregistrement (reprise, version live…).

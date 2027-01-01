@@ -117,8 +117,8 @@ func TransliterateKana(s string) string {
 		if r == 'っ' || r == 'ッ' {
 			if i+1 < n {
 				nextRom := ""
-				if i+2 <= n {
-					if rom, ok := digraphs[string(runes[i+1:i+2])]; ok {
+				if i+3 <= n {
+					if rom, ok := digraphs[string(runes[i+1:i+3])]; ok {
 						nextRom = rom
 					}
 				}

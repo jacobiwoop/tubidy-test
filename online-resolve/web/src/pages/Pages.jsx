@@ -73,7 +73,7 @@ export function Search() {
             </section>
           </div>
           {data.albums.length > 0 && <Section title="Albums" id="h-salb"><CardGrid cards={data.albums.slice(0, 8)} onPlay={playCard} /></Section>}
-          {data.artists.length > 1 && <Section title="Artistes" id="h-sart"><CardGrid cards={data.artists.slice(0, 8)} /></Section>}
+          {data.artists.length > 0 && <Section title="Artistes" id="h-sart"><CardGrid cards={data.artists.slice(0, 8)} /></Section>}
           {data.playlists.length > 0 && <Section title="Playlists" id="h-spl"><CardGrid cards={data.playlists.slice(0, 8)} onPlay={playCard} /></Section>}
         </>
       )}
@@ -81,7 +81,7 @@ export function Search() {
       {data && tab === 'albums' && <CardGrid cards={data.albums} onPlay={playCard} />}
       {data && tab === 'artists' && <CardGrid cards={data.artists} />}
       {data && tab === 'playlists' && <CardGrid cards={data.playlists} onPlay={playCard} />}
-      {data && !data.tracks.length && !data.albums.length && !data.artists.length && <div className="state">Aucun résultat.</div>}
+      {data && !data.tracks.length && !data.albums.length && !data.artists.length && !data.playlists.length && <div className="state">Aucun résultat.</div>}
     </div>
   );
 }

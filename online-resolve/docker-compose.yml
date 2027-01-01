@@ -1,0 +1,17 @@
+services:
+  spotiwoop:
+    build: .
+    container_name: spotiwoop
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8090:8090"
+    environment:
+      - DATA_DIR=/data
+      - STATIC_DIR=/app/web/dist
+      - AUTH_SECRET=${AUTH_SECRET}
+      - RELAY_SECRET=${RELAY_SECRET}
+    volumes:
+      - spotiwoop_data:/data
+
+volumes:
+  spotiwoop_data:

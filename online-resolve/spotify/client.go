@@ -37,9 +37,16 @@ type Client struct {
 	deviceID         string
 	clientVersion    string
 	cookies          map[string]string
+	hashes           *HashStore
 }
 
 type Option func(*Client)
+
+func WithHashStorePath(path string) Option {
+	return func(c *Client) {
+		c.hashes = newHashStore(path)
+	}
+}
 
 func WithHTTPClient(httpClient *http.Client) Option {
 	return func(c *Client) {
@@ -72,6 +79,7 @@ func New(opts ...Option) *Client {
 		clientTokenHost: "https://clienttoken.spotify.com",
 		now:             time.Now,
 		cookies:         map[string]string{},
+		hashes:          newHashStore(""),
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -104,7 +112,7 @@ func (c *Client) Search(ctx context.Context, query string, limit, offset int) (S
 		"extensions": map[string]any{
 			"persistedQuery": map[string]any{
 				"version":    1,
-				"sha256Hash": searchHash,
+				"sha256Hash": c.hashes.Get("searchDesktop"),
 			},
 		},
 	}
@@ -145,6 +153,23 @@ func (c *Client) Query(ctx context.Context, payload any, out any) error {
 		code, body, err = c.postQuery(ctx, payload, accessToken, clientToken, version)
 		if err != nil {
 			return err
+		}
+	}
+	if (code == http.StatusBadRequest || code == http.StatusOK) && isStaleHashBody(body) {
+		if m, ok := payload.(map[string]any); ok {
+			if op, _ := m["operationName"].(string); op != "" {
+				if newHash, rerr := c.RepairHash(ctx, op); rerr == nil && newHash != "" {
+					if ext, ok := m["extensions"].(map[string]any); ok {
+						if pq, ok := ext["persistedQuery"].(map[string]any); ok {
+							pq["sha256Hash"] = newHash
+						}
+					}
+					code, body, err = c.postQuery(ctx, payload, accessToken, clientToken, version)
+					if err != nil {
+						return err
+					}
+				}
+			}
 		}
 	}
 	if code != http.StatusOK {

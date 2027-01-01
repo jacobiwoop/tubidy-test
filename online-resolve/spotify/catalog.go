@@ -100,7 +100,7 @@ func (c *Client) Artist(ctx context.Context, id string) (ArtistPage, error) {
 		return ArtistPage{}, fmt.Errorf("spotify: identifiant d'artiste vide")
 	}
 	var root map[string]any
-	err := c.Query(ctx, persisted("queryArtistOverview", hashArtistOverview, map[string]any{
+	err := c.Query(ctx, persisted("queryArtistOverview", c.hashes.Get("queryArtistOverview"), map[string]any{
 		"uri": "spotify:artist:" + id, "locale": "", "includePrerelease": true,
 	}), &root)
 	if err != nil {
@@ -153,13 +153,13 @@ func ParseArtist(a map[string]any) ArtistPage {
 	return p
 }
 
-// Album rend un album et ses titres (avec leurs écoutes).
+// Album rend un album et tous ses titres (pagination automatique au-delà de 50).
 func (c *Client) Album(ctx context.Context, id string) (AlbumPage, error) {
 	if id == "" {
 		return AlbumPage{}, fmt.Errorf("spotify: identifiant d'album vide")
 	}
 	var root map[string]any
-	err := c.Query(ctx, persisted("getAlbum", hashAlbum, map[string]any{
+	err := c.Query(ctx, persisted("getAlbum", c.hashes.Get("getAlbum"), map[string]any{
 		"uri": "spotify:album:" + id, "locale": "", "offset": 0, "limit": 50,
 	}), &root)
 	if err != nil {
@@ -169,7 +169,23 @@ func (c *Client) Album(ctx context.Context, id string) (AlbumPage, error) {
 	if str(al, "name") == "" {
 		return AlbumPage{}, fmt.Errorf("spotify: album %s introuvable", id)
 	}
-	return ParseAlbum(al), nil
+	page := ParseAlbum(al)
+	// Pagination au-delà de 50 titres (bornée à 500 titres)
+	for len(page.Tracks) < page.TotalTracks && len(page.Tracks) < 500 {
+		var nextRoot map[string]any
+		err := c.Query(ctx, persisted("getAlbum", c.hashes.Get("getAlbum"), map[string]any{
+			"uri": "spotify:album:" + id, "locale": "", "offset": len(page.Tracks), "limit": 50,
+		}), &nextRoot)
+		if err != nil {
+			break
+		}
+		nextPage := ParseAlbum(obj(obj(nextRoot, "data"), "albumUnion"))
+		if len(nextPage.Tracks) == 0 {
+			break
+		}
+		page.Tracks = append(page.Tracks, nextPage.Tracks...)
+	}
+	return page, nil
 }
 
 // ParseAlbum lit albumUnion.
@@ -209,13 +225,13 @@ func ParseAlbum(al map[string]any) AlbumPage {
 	return p
 }
 
-// Playlist rend une playlist et ses titres (jusqu'à 100).
+// Playlist rend une playlist et tous ses titres (pagination automatique au-delà de 100, jusqu'à 1000).
 func (c *Client) Playlist(ctx context.Context, id string) (PlaylistPage, error) {
 	if id == "" {
 		return PlaylistPage{}, fmt.Errorf("spotify: identifiant de playlist vide")
 	}
 	var root map[string]any
-	err := c.Query(ctx, persisted("fetchPlaylist", hashPlaylist, map[string]any{
+	err := c.Query(ctx, persisted("fetchPlaylist", c.hashes.Get("fetchPlaylist"), map[string]any{
 		"uri": "spotify:playlist:" + id, "offset": 0, "limit": 100, "enableWatchFeedEntrypoint": false,
 	}), &root)
 	if err != nil {
@@ -225,7 +241,22 @@ func (c *Client) Playlist(ctx context.Context, id string) (PlaylistPage, error) 
 	if str(pl, "name") == "" {
 		return PlaylistPage{}, fmt.Errorf("spotify: playlist %s introuvable", id)
 	}
-	return ParsePlaylist(pl), nil
+	page := ParsePlaylist(pl)
+	for len(page.Tracks) < page.TotalTracks && len(page.Tracks) < 1000 {
+		var nextRoot map[string]any
+		err := c.Query(ctx, persisted("fetchPlaylist", c.hashes.Get("fetchPlaylist"), map[string]any{
+			"uri": "spotify:playlist:" + id, "offset": len(page.Tracks), "limit": 100, "enableWatchFeedEntrypoint": false,
+		}), &nextRoot)
+		if err != nil {
+			break
+		}
+		nextPage := ParsePlaylist(obj(obj(nextRoot, "data"), "playlistV2"))
+		if len(nextPage.Tracks) == 0 {
+			break
+		}
+		page.Tracks = append(page.Tracks, nextPage.Tracks...)
+	}
+	return page, nil
 }
 
 // ParsePlaylist lit playlistV2.

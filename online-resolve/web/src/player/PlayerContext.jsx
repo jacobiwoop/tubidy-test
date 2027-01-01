@@ -7,8 +7,12 @@ const PlayerCtx = createContext(null);
 export const usePlayer = () => useContext(PlayerCtx);
 
 const STREAM_TTL = 10 * 60 * 1000; // les liens Audiomack valent ~4 h, ceux de Tubidy moins : on reste prudent
-const norm = (s) => (s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
-const sameSong = (a, b) => a.id === b.id || (norm(a.title) === norm(b.title) && norm(a.artist).split(' ')[0] === norm(b.artist).split(' ')[0]);
+const norm = (s) => (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+const sameSong = (a, b) => {
+  if (a.id && b.id && a.id === b.id) return true;
+  const ta = norm(a.title), tb = norm(b.title);
+  return ta.length > 0 && ta === tb && norm(a.artist) === norm(b.artist);
+};
 
 export function PlayerProvider({ children }) {
   const audio = useMemo(() => new Audio(), []);
@@ -98,7 +102,7 @@ export function PlayerProvider({ children }) {
     } catch (err) {
       if (seq !== loadSeq.current || err?.name === 'AbortError') return;
       streams.current.delete(track.id);
-      if (!retried && err?.name !== 'NotAllowedError') return load(i, q, true); // lien expiré : on résout à nouveau une fois
+      if (!retried && err?.name !== 'NotAllowedError' && err?.status !== 404) return load(i, q, true); // lien expiré : on résout à nouveau une fois (jamais sur 404)
       if (err?.name === 'NotAllowedError') { setStatus('paused'); return; } // lecture auto bloquée : un clic suffira
       notify(`Impossible de lire « ${track.title} », titre suivant.`);
       if (i + 1 < q.length) setTimeout(() => seq === loadSeq.current && load(i + 1, q), 400);

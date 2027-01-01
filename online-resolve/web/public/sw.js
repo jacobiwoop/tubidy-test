@@ -46,7 +46,7 @@ async function networkFirst(request, cacheName, { wait = 0, fallback, max } = {}
   try {
     const net = fetch(request);
     const res = await (wait ? Promise.race([net, timeout(wait)]) : net);
-    if (res.ok) {
+    if (res.status === 200) {
       cache.put(request, res.clone());
       if (max) trim(cacheName, max);
     }
@@ -84,8 +84,15 @@ self.addEventListener('fetch', (event) => {
       event.respondWith(cacheFirst(request, ASSETS));
     } else if (url.pathname.startsWith('/api/')) {
       const route = url.searchParams.get('route') || url.pathname.slice(5);
-      // Liens de lecture et paroles en flux : toujours en direct.
-      if (route.startsWith('resolve') || url.searchParams.get('stream') === '1') return;
+      // Liens de lecture, audio, auth, sync, jam et paroles en flux : toujours en direct.
+      if (
+        route.startsWith('resolve') ||
+        route.startsWith('audio') ||
+        route.startsWith('auth') ||
+        route.startsWith('sync') ||
+        route.startsWith('jam') ||
+        url.searchParams.get('stream') === '1'
+      ) return;
       event.respondWith(networkFirst(request, API, { max: MAX_API }));
     } else if (/\.(png|svg|ico|webmanifest)$/.test(url.pathname)) {
       event.respondWith(cacheFirst(request, SHELL));

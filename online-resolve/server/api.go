@@ -37,10 +37,43 @@ var routes = map[string]route{
 	"regions":  {24 * time.Hour, apiRegions},
 	"browse":   {6 * time.Hour, apiBrowse},
 	"category": {time.Hour, apiCategory},
-	"playlist": {30 * time.Minute, apiPlaylist},
-	"album":    {6 * time.Hour, apiAlbum},
-	"artist":   {time.Hour, apiArtist},
-	"radio":    {30 * time.Minute, apiRadio},
+	"playlist":    {30 * time.Minute, apiPlaylist},
+	"album":       {6 * time.Hour, apiAlbum},
+	"artist":      {time.Hour, apiArtist},
+	"radio":       {30 * time.Minute, apiRadio},
+	"url/resolve": {15 * time.Minute, apiURLResolve},
+}
+
+func normArtistKey(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(s) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r > 127 {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func apiURLResolve(ctx context.Context, cfg Config, r *http.Request) (any, error) {
+	raw := strings.TrimSpace(r.URL.Query().Get("url"))
+	if raw == "" {
+		return nil, fmt.Errorf("%w : url", errBadRequest)
+	}
+	link, err := cfg.SP.ResolveLink(ctx, raw)
+	if err != nil {
+		return nil, fmt.Errorf("%w : %v", errBadRequest, err)
+	}
+	out := map[string]any{
+		"kind": link.Kind,
+		"id":   link.ID,
+		"ref":  link.Ref,
+	}
+	if link.Kind == "track" {
+		if tr, err := cfg.SP.Track(ctx, link.ID); err == nil {
+			out["track"] = fromSPTrack(tr)
+		}
+	}
+	return out, nil
 }
 
 // API sert /api/<route> ; "resolve" garde son propre traitement (liens jamais mis en cache).
@@ -61,7 +94,17 @@ func API(cfg Config) http.HandlerFunc {
 			audio(w, r)
 			return
 		}
-		if name == "lyrics" && r.Method == http.MethodGet {
+		if name == "health" {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Write([]byte(`{"status":"ok"}`))
+			return
+		}
+		if name == "lyrics" {
+			if r.Method != http.MethodGet {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				writeError(w, http.StatusMethodNotAllowed, "méthode GET attendue")
+				return
+			}
 			if !allowed(cfg, r) {
 				w.Header().Set("Content-Type", "application/json; charset=utf-8")
 				writeError(w, http.StatusUnauthorized, "clé d'accès absente ou invalide")
@@ -357,6 +400,9 @@ func apiCategory(ctx context.Context, cfg Config, r *http.Request) (any, error) 
 	}
 	title, pls, err := cfg.AM.CategoryPlaylists(ctx, slug)
 	if err != nil {
+		if strings.Contains(err.Error(), "cannot unmarshal") || strings.Contains(err.Error(), "404") {
+			return nil, errNotFound
+		}
 		return nil, err
 	}
 	if len(pls) == 0 {
@@ -371,7 +417,11 @@ func apiPlaylist(ctx context.Context, cfg Config, r *http.Request) (any, error) 
 	ref := r.URL.Query().Get("ref")
 	switch {
 	case strings.HasPrefix(ref, "sp:"):
-		p, err := cfg.SP.Playlist(ctx, strings.TrimPrefix(ref, "sp:"))
+		spID := strings.TrimSpace(strings.TrimPrefix(ref, "sp:"))
+		if spID == "" {
+			return nil, fmt.Errorf("%w : ref", errBadRequest)
+		}
+		p, err := cfg.SP.Playlist(ctx, spID)
 		if err != nil {
 			return nil, err
 		}
@@ -458,14 +508,12 @@ func apiArtist(ctx context.Context, cfg Config, r *http.Request) (any, error) {
 			return nil, err
 		}
 		id = ""
+		normName := normArtistKey(name)
 		for _, a := range res.Artists {
-			if strings.EqualFold(a.Name, name) {
+			if strings.EqualFold(a.Name, name) || (normName != "" && normArtistKey(a.Name) == normName) {
 				id = a.ID
 				break
 			}
-		}
-		if id == "" && len(res.Artists) > 0 {
-			id = res.Artists[0].ID
 		}
 		if id == "" {
 			return nil, errNotFound

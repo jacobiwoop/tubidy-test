@@ -10,21 +10,27 @@ import Lyrics from './Lyrics';
 import LyricLine from './LyricLine';
 import { useLyrics, useServerLyrics } from '../player/lyricsStore';
 import { canInstall, dismiss, dismissedRecently, install, useInstall } from '../install';
+import { useAuth } from '../auth';
 
 const NAV = [
   { to: '/', label: 'Découvrir', icon: I.Discover, end: true },
   { to: '/charts', label: 'Charts', icon: I.Charts },
   { to: '/browse', label: 'Parcourir', icon: I.Browse },
   { to: '/search', label: 'Recherche', icon: I.Search },
+  { to: '/jam', label: 'Jam', icon: I.Radio },
 ];
+
+const SPOTIFY_LINK_RE = /^(https?:\/\/(open\.spotify\.com|spotify\.link|spoti\.fi)\/\S+|spotify:(track|album|playlist|artist):[A-Za-z0-9]{10,})$/i;
 
 export default function Shell() {
   const [panel, setPanel] = useState(null); // 'queue' | null
   const [npOpen, setNpOpen] = useState(null); // null | 'cover' | 'lyrics' (vue de départ sur téléphone)
   const { toast, current } = usePlayer();
-  const { pathname } = useLocation();
+  const { pathname, search } = useLocation();
+  const auth = useAuth();
+  const libTab = pathname === '/library' ? (new URLSearchParams(search).get('tab') || 'liked') : null;
   useServerLyrics(current); // paroles cherchées dès le début du titre, pour la barre comme pour le grand lecteur
-  useEffect(() => { window.scrollTo(0, 0); setNpOpen(null); }, [pathname]);
+  useEffect(() => { window.scrollTo(0, 0); setNpOpen(null); setPanel(null); }, [pathname]);
 
   return (
     <div className="app">
@@ -42,9 +48,11 @@ export default function Shell() {
           </div>
           <div className="nav-group" style={{ borderTop: '1px solid #1c1c1c', paddingTop: 20 }}>
             <div className="nav-label">MA MUSIQUE</div>
-            <NavLink to="/library" className={({ isActive }) => `nav-link${isActive ? ' active' : ''}`} style={{ fontSize: 15 }}><I.Heart size={20} />Titres aimés</NavLink>
-            <NavLink to="/library?tab=recent" className="nav-link" style={{ fontSize: 15 }}><I.Clock size={20} />Écoutés récemment</NavLink>
-            <NavLink to="/library?tab=playlists" className="nav-link" style={{ fontSize: 15 }}><I.Queue size={20} />Mes playlists</NavLink>
+            <Link to="/library" className={`nav-link${libTab === 'liked' ? ' active' : ''}`} style={{ fontSize: 15 }}><I.Heart size={20} />Titres aimés</Link>
+            <Link to="/library?tab=downloads" className={`nav-link${libTab === 'downloads' ? ' active' : ''}`} style={{ fontSize: 15 }}><I.Download size={20} />Téléchargés</Link>
+            <Link to="/library?tab=recent" className={`nav-link${libTab === 'recent' ? ' active' : ''}`} style={{ fontSize: 15 }}><I.Clock size={20} />Écoutés récemment</Link>
+            <Link to="/library?tab=playlists" className={`nav-link${libTab === 'playlists' ? ' active' : ''}`} style={{ fontSize: 15 }}><I.Queue size={20} />Mes playlists</Link>
+            <NavLink to="/account" className={({ isActive }) => `nav-link${isActive ? ' active' : ''}`} style={{ fontSize: 15 }}><I.Live size={20} />{auth.user ? auth.user.displayName : 'Compte & Synchro'}</NavLink>
           </div>
         </nav>
         <main className="main" id="contenu">
@@ -69,14 +77,41 @@ export default function Shell() {
 
 function TopBar() {
   const navigate = useNavigate();
+  const player = usePlayer();
+  const auth = useAuth();
   const [params] = useSearchParams();
   const { pathname } = useLocation();
   const [q, setQ] = useState(pathname === '/search' ? params.get('q') || '' : '');
   useEffect(() => { if (pathname === '/search') setQ(params.get('q') || ''); }, [pathname, params]);
+
+  const handleSpotifyLink = async (raw) => {
+    try {
+      const r = await fetch(`/api/url/resolve?url=${encodeURIComponent(raw)}`);
+      const d = await r.json();
+      if (!r.ok) {
+        player.notify(d.error || 'Lien Spotify non reconnu.');
+        return;
+      }
+      setQ('');
+      if (d.kind === 'track' && d.track) {
+        player.playList([d.track], 0, { continuous: true, label: `Lien · ${d.track.title}` });
+        player.notify(`Lecture : ${d.track.title}`);
+      } else if (d.kind === 'album' && d.ref) {
+        navigate(`/album/${encodeURIComponent(d.ref)}`);
+      } else if (d.kind === 'playlist' && d.ref) {
+        navigate(`/playlist/${encodeURIComponent(d.ref)}`);
+      } else if (d.kind === 'artist' && d.ref) {
+        navigate(`/artist/${encodeURIComponent(d.ref)}`);
+      }
+    } catch {
+      player.notify('Impossible d’importer ce lien Spotify.');
+    }
+  };
+
   // Recherche au fil de la frappe, une fois la saisie posée.
   useEffect(() => {
     const term = q.trim();
-    if (!term || (pathname === '/search' && term === (params.get('q') || ''))) return;
+    if (!term || SPOTIFY_LINK_RE.test(term) || (pathname === '/search' && term === (params.get('q') || ''))) return;
     const t = setTimeout(() => navigate(`/search?q=${encodeURIComponent(term)}`, { replace: pathname === '/search' }), 450);
     return () => clearTimeout(t);
   }, [q]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -86,19 +121,23 @@ function TopBar() {
   const typed = q.trim().toLowerCase();
   const suggestions = history.filter((s) => s.toLowerCase().includes(typed) && s.toLowerCase() !== typed).slice(0, 8);
   const go = (term) => {
-    setQ(term);
     setOpen(false);
-    pushSearch(term);
     document.activeElement?.blur();
+    if (SPOTIFY_LINK_RE.test(term)) {
+      handleSpotifyLink(term);
+      return;
+    }
+    setQ(term);
+    pushSearch(term);
     navigate(`/search?q=${encodeURIComponent(term)}`);
   };
   return (
     <header className="topbar">
       <Link to="/" className="logo" aria-label="Spotywoop, accueil"><I.Logo /><span>spotywoop</span></Link>
       <form role="search" className="searchbox" onSubmit={(e) => { e.preventDefault(); if (q.trim()) go(q.trim()); }}>
-        <label htmlFor="q" className="sr-only">Rechercher</label>
+        <label htmlFor="q" className="sr-only">Rechercher ou coller un lien Spotify</label>
         <I.Search size={20} />
-        <input id="q" type="search" value={q} onChange={(e) => { setQ(e.target.value); setOpen(true); }} placeholder="Artistes, titres, albums…" autoComplete="off"
+        <input id="q" type="search" value={q} onChange={(e) => { setQ(e.target.value); setOpen(true); }} placeholder="Artistes, titres, albums ou lien Spotify…" autoComplete="off"
           onFocus={() => setOpen(true)} onBlur={() => setOpen(false)} onKeyDown={(e) => { if (e.key === 'Escape') setOpen(false); }}
           aria-expanded={open && suggestions.length > 0} aria-controls="search-suggest" />
         {open && suggestions.length > 0 && (
@@ -112,7 +151,8 @@ function TopBar() {
       </form>
       <div className="topbar-actions">
         <InstallButton />
-        <Link to="/library" className="btn btn-ghost" style={{ height: 44 }}><I.Heart size={18} />Ma musique</Link>
+        <Link to="/jam" className="btn btn-ghost" style={{ height: 44 }}><I.Radio size={18} />Jam</Link>
+        <Link to="/account" className="btn btn-ghost" style={{ height: 44 }}>{auth.user ? auth.user.displayName : 'Compte'}</Link>
       </div>
     </header>
   );
